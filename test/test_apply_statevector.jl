@@ -1,11 +1,11 @@
 using Test
 using LinearAlgebra
-using MyJuliVQC
-using MyJuliVQC.Gates
+using NewMyJuliVQC
+using NewMyJuliVQC.Gates
 
 # convenient aliases
-matrix = MyJuliVQC.matrix
-qubits = MyJuliVQC.qubits
+matrix = NewMyJuliVQC.matrix
+qubits = NewMyJuliVQC.qubits
 
 # ========== Utility: construct a "full-space operator" consistent with the bit-ordering used in apply! ==========
 
@@ -46,12 +46,12 @@ function embed_full(n::Int, positions::AbstractVector{<:Integer}, U::AbstractMat
 end
 
 # Multiply all gates in a QCircuit to obtain the global unitary U (noise-free only: QuantumGate).
-function circuit_full_unitary(n::Int, circ::MyJuliVQC.QCircuit)
+function circuit_full_unitary(n::Int, circ::NewMyJuliVQC.QCircuit)
     # First materialize parameterized gates into concrete gates
     ops = CircuitElement[]
     for x in circ
-        if x isa MyJuliVQC.Gates.ParamOp
-            push!(ops, x.build(x.params))
+        if x isa NewMyJuliVQC.Gates.ParamOp
+            push!(ops, instantiate(x))
         else
             push!(ops, x)
         end
@@ -62,7 +62,7 @@ function circuit_full_unitary(n::Int, circ::MyJuliVQC.QCircuit)
     d = 1 << n
     Uall = Matrix{ComplexF64}(I, d, d)
     for op in ops
-        @assert op isa MyJuliVQC.QuantumGate "StateVector supports only noiseless circuits (QuantumMap not allowed)"
+        @assert op isa NewMyJuliVQC.QuantumGate "StateVector supports only noiseless circuits (QuantumMap not allowed)"
         pos = qubits(op)
         Uloc = matrix(op)
         Ufull = embed_full(n, pos, Uloc)
@@ -83,7 +83,7 @@ function make_init_state(n::Int)
         end
     end
     v ./= norm(v)
-    return MyJuliVQC.StateVector(v)
+    return NewMyJuliVQC.StateVector(v)
 end
 
 @testset "apply! on StateVector matches full-matrix evolution (n=6)" begin
@@ -102,9 +102,8 @@ end
     )
 
     # 1) apply 
-    ψ1 = MyJuliVQC.apply(circ, ψ0)
+    ψ1 = NewMyJuliVQC.apply(circ, ψ0)
     ψ2 = circ * ψ0  # overloaded *
-    ψ3 = MyJuliVQC.apply_ad(circ, ψ0)
 
     # 2) Full-matrix evolution
     U = circuit_full_unitary(n, circ)
@@ -113,6 +112,5 @@ end
     # Compare results
     @test isapprox(ψ1.data, ϕ; atol=1e-10, rtol=0)
     @test isapprox(ψ2.data, ϕ; atol=1e-10, rtol=0)
-    @test isapprox(ψ3.data, ϕ; atol=1e-10, rtol=0)
 end
 

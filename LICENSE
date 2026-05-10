@@ -1,10 +1,10 @@
-MyJuliVQC.jl
+NewMyJuliVQC.jl
 Copyright (c) 2025 Han Hao <515673679@qq.com>
 
 This project is licensed under the GNU General Public License v3.0 (GPL-3.0).
 
 Some portions of this software are adapted from JuliVQC.jl
-(copyright © Weiyou Liao), which is distributed under GPL-3.0.
+(copyright (c) Weiyou Liao), which is distributed under GPL-3.0.
 In compliance with the GPL-3.0 license, this project is also
 distributed under the terms of the GPL-3.0.
 

@@ -1,14 +1,14 @@
 using Test
 using LinearAlgebra
-using MyJuliVQC
-using MyJuliVQC.Gates
-using MyJuliVQC.Channels
+using NewMyJuliVQC
+using NewMyJuliVQC.Gates
+using NewMyJuliVQC.Channels
 
 # Convenient aliases
-matrix = MyJuliVQC.matrix
-qubits = MyJuliVQC.qubits
-kraus  = MyJuliVQC.kraus
-#flattened_ops = MyJuliVQC.flattened_ops
+matrix = NewMyJuliVQC.matrix
+qubits = NewMyJuliVQC.qubits
+kraus  = NewMyJuliVQC.kraus
+#flattened_ops = NewMyJuliVQC.flattened_ops
 
 # ---------------- Utility: embed local operators into the full n-qubit Hilbert space ----------------
 
@@ -40,21 +40,21 @@ function embed_full(n::Int, positions::AbstractVector{<:Integer}, U::AbstractMat
     return P' * U_big * P
 end
 
-function full_evolve_density(n::Int, circ::MyJuliVQC.QCircuit, M0::AbstractMatrix)
+function full_evolve_density(n::Int, circ::NewMyJuliVQC.QCircuit, M0::AbstractMatrix)
     M = Matrix{ComplexF64}(M0)
     for op in circ
         # Materialize parameterized gates / channels
         x = op
-        if  x isa MyJuliVQC.Gates.ParamOp
-            x = x.build(x.params)
+        if  x isa NewMyJuliVQC.Gates.ParamOp
+            x = instantiate(x)
         end
 
-        if x isa MyJuliVQC.QuantumGate
+        if x isa NewMyJuliVQC.QuantumGate
             pos = qubits(x)
             U   = matrix(x)
             Ufull = embed_full(n, pos, U)
             M = Ufull * M * adjoint(Ufull)
-        elseif x isa MyJuliVQC.QuantumMap
+        elseif x isa NewMyJuliVQC.QuantumMap
             pos = qubits(x)
             Ks  = kraus(x)
             Msum = zeros(eltype(M), size(M,1), size(M,2))
@@ -101,7 +101,7 @@ let
     # Kraus channel on qubits (1,2): { 0.5*CNOT, sqrt(3/4)*CZ }
     K1 = 0.5 * matrix(CNOTGate(1,2))
     K2 = sqrt(3/4) * matrix(CZGate(1,2))
-    chan12 = MyJuliVQC.QuantumMap([1,2], [K1, K2]; check_tp=true)
+    chan12 = NewMyJuliVQC.QuantumMap([1,2], [K1, K2]; check_tp=true)
 
     circ = QCircuit([
         Depolarizing(4; p=0.3),     # channel
@@ -115,12 +115,11 @@ let
     # -------- case 1: |ψ1><ψ1| --------
     ψ1 = psi1_vec()
     M1 = ψ1 * ψ1'                       # 2^n × 2^n
-    ρ1 = MyJuliVQC.DensityMatrix(M1)    # stored in vectorized form
+    ρ1 = NewMyJuliVQC.DensityMatrix(M1)    # stored in vectorized form
 
     # apply
     ρ1_ = apply(circ, ρ1)
     ρ1__ = circ * ρ1  
-    ρ1_ad = MyJuliVQC.apply_ad(circ, ρ1)
 
 
     # Full-matrix reference evolution
@@ -129,18 +128,16 @@ let
     @testset "apply(DensityMatrix) — pure state projector" begin
         @test isapprox(ρ1_.data, vec(M1_ref); atol=1e-10, rtol=0)
         @test isapprox(ρ1__.data, vec(M1_ref); atol=1e-10, rtol=0)
-        @test isapprox(ρ1_ad.data, vec(M1_ref); atol=1e-10, rtol=0)
     end
 
     # -------- case 2: 0.3|ψ1><ψ1| + 0.7|ψ2><ψ2| --------
     ψ2 = psi2_vec()
     Mmix = 0.3*(ψ1*ψ1') + 0.7*(ψ2*ψ2')
-    ρmix = MyJuliVQC.DensityMatrix(Mmix)
+    ρmix = NewMyJuliVQC.DensityMatrix(Mmix)
 
     # apply
     ρmix_ = apply(circ, ρmix)
     ρmix__ = circ * ρmix  
-    ρmix_ad = MyJuliVQC.apply_ad(circ, ρmix)
 
     # reference
     Mmix_ref = full_evolve_density(n, circ, Mmix)
@@ -148,6 +145,5 @@ let
     @testset "apply(DensityMatrix) — classical mixture of two pure states" begin
         @test isapprox(ρmix_.data, vec(Mmix_ref); atol=1e-10, rtol=0)
         @test isapprox(ρmix__.data, vec(Mmix_ref); atol=1e-10, rtol=0)
-        @test isapprox(ρmix_ad.data, vec(Mmix_ref); atol=1e-10, rtol=0)
     end
 end

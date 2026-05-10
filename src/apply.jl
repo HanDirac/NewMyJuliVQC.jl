@@ -1,473 +1,278 @@
-using LinearAlgebra
-using Base.Threads
+#=
+    apply.jl
 
-module _ThreadingUtil
-    using LinearAlgebra
-    const BLAS_mod = LinearAlgebra.BLAS
-    # Utility functions for saving/restoring BLAS thread counts
-    set_blas_threads!(n::Int) = try; BLAS_mod.set_num_threads(n); catch; end
-    get_blas_threads() = try; BLAS_mod.get_num_threads(); catch; 1; end
+Core state-evolution kernels for NewMyJuliVQC.
+
+Performance strategy:
+
+* preserve the thesis Chapter 3.3 Schrödinger-style tensor-contraction logic;
+* cache position-dependent gather/scatter plans;
+* avoid forming `kron(conj(U), U)` for density-matrix unitary gates;
+* use unrolled small-panel kernels for `2×2`, `4×4`, and `8×8` local matrices;
+* route large local multiplies through `mul!`, so an external BLAS backend
+  such as `MKL.jl` can accelerate them automatically;
+* when `LoopVectorization.jl` is available, the generic panel kernel upgrades
+  to a `@turbo` loop without creating a hard dependency.
+=#
+using LinearAlgebra
+using .Gates: ParamOp, instantiate
+
+struct _ApplyPlan
+    nlogical::Int
+    positions::Vector{Int}
+    strides::Vector{Int}
+    other_strides::Vector{Int}
+    offs::Vector{Int}
+    dloc::Int
+    drest::Int
+    panel::Int
 end
 
-# Top-level short aliases (declared in a legal position)
-const get_blas_threads  = _ThreadingUtil.get_blas_threads
-const set_blas_threads! = _ThreadingUtil.set_blas_threads!
+const _APPLY_PLAN_CACHE = Dict{Tuple{Int,Tuple{Vararg{Int}}},_ApplyPlan}()
+const _APPLY_PLAN_CACHE_LOCK = ReentrantLock()
 
-#### a) apply! for StateVector (noiseless Schrödinger evolution) ####
-    """
-        apply!(circ::QCircuit, ψ::StateVector)
+_plan_key(nlogical::Int, positions::AbstractVector{<:Integer}) =
+    (nlogical, Tuple(Int.(positions)))
 
-    Apply the quantum circuit `circ` to the pure state `ψ` (**in place**).
-    Only supports **noiseless** circuits: if the circuit contains a `QuantumMap`, an error is thrown.
-    For each parametric operation `(; params, mask, build)` in `circ`,
-    the gate is instantiated at runtime by calling `build(params)` before application.
-    """
-    function apply!(circ::QCircuit, ψ::StateVector)
-        # Flatten the circuit and apply gates sequentially
-#        ops = flattened_ops(circ)
-        ops = circ
-
-        # Type alias
-        Tψ = eltype(ψ)
-
-        # Execute each operation
-        for (k, op) in enumerate(ops)
-            if op isa QuantumMap
-                throw(ArgumentError("apply!(StateVector) only supports noiseless circuits (found QuantumMap at position $k)"))
+function _make_apply_plan(nlogical::Int, positions::AbstractVector{<:Integer})
+    pos = collect(Int, positions)
+    m = length(pos)
+    all(1 .<= pos .<= nlogical) || throw(ArgumentError("positions out of range for a $nlogical-logical-qubit vector"))
+    strides = [1 << (p - 1) for p in pos]
+    other_positions = setdiff(collect(1:nlogical), pos)
+    other_strides = [1 << (p - 1) for p in other_positions]
+    dloc = 1 << m
+    drest = 1 << (nlogical - m)
+    offs = Vector{Int}(undef, dloc)
+    @inbounds for t in 0:(dloc - 1)
+        off = 1
+        bits = t
+        for k in 1:m
+            if (bits & 0x1) == 0x1
+                off += strides[k]
             end
-            gate =
-                if op isa ParamOp
-                    op.build(op.params)
-                elseif op isa QuantumGate
-                    op
-                else
-                    throw(ArgumentError("unsupported op at position $k: $(typeof(op)); expected QuantumGate or ParamOp"))
-                end
-
-            _apply_gate!(ψ.data, qubits(gate), matrix(gate))
+            bits >>= 1
         end
-
-        return ψ
+        offs[t + 1] = off
     end
+    return _ApplyPlan(nlogical, pos, strides, other_strides, offs, dloc, drest, min(8, max(1, drest)))
+end
 
-    # ---------- Internal utility: apply an arbitrary m-qubit gate to a state vector ----------
-
-    # Apply an m-qubit unitary matrix U to the qubits specified by `positions`.
-    # data: state vector of length 2^n (modified in place)
-    function _apply_gate!(data::Vector{Tψ}, positions::Vector{Int}, U::AbstractMatrix{S}) where {Tψ,S}
-        m = length(positions)
-        @assert m ≥ 1 "gate arity must be ≥ 1"
-        N = length(data)
-        @assert ispow2(N) "state vector length must be a power of 2, got $N"
-        n = floor(Int, log2(N))
-        @assert all(1 .≤ positions .≤ n) "gate positions out of range 1..$n"
-
-        # ---- Precomputation ----
-        # Strides for target bits (determine jumps within each 2^m local block)
-        strides = map(p -> 1 << (p - 1), positions)
-        dloc    = 1 << m                      # Local dimension 2^m
-        drest   = 1 << (n - m)                # Number of enumerations for remaining bits
-
-        # Convert U to the element type
-        Uloc = Matrix{Tψ}(U)
-
-        # Precompute global offset off(t) for each local index t ∈ 0..2^m-1
-        offs = Vector{UInt}(undef, dloc)
-        @inbounds for t in 0:(dloc-1)
-            off = UInt(0); tt = t
-            @inbounds for k = 1:m
-                if (tt & 0x1) == 0x1
-                    off += UInt(strides[k])
-                end
-                tt >>= 1
-            end
-            offs[t+1] = off
+function _get_apply_plan(nlogical::Int, positions::AbstractVector{<:Integer})
+    key = _plan_key(nlogical, positions)
+    lock(_APPLY_PLAN_CACHE_LOCK)
+    try
+        return get!(_APPLY_PLAN_CACHE, key) do
+            _make_apply_plan(nlogical, positions)
         end
-
-        # Remaining bits and their strides (determine base of each “block”)
-        others = setdiff(collect(1:n), positions)       # ascending order
-        strides_other = map(p -> 1 << (p - 1), others)
-
-        # Number of columns per panel
-        panel = min(8, drest)                           
-
-        # Preallocate panel buffers
-        VB   = Matrix{Tψ}(undef, dloc, panel)           # Collected local vectors (columns)
-        OUTB = similar(VB)                               # Result after multiplying by U
-
-        # Helper: compute base address for block r (target bits = 0)
-        base_from_r(r::Int) = begin
-            b = UInt(0); rr = r
-            @inbounds for k = 1:length(strides_other)
-                if (rr & 0x1) == 0x1
-                    b += UInt(strides_other[k])
-                end
-                rr >>= 1
-            end
-            b
-        end
-
-        # ---- Outer loop over blocks (panels) of remaining bits ----
-        # Inner loop performs dloc×B small matrix multiplications
-        r0 = 0
-        while r0 < drest
-            B = min(panel, drest - r0)                   # Actual number of columns this round
-            use_outer_threads_local = MyJuliVQC.use_outer_threads() &&
-                          (dloc <= MyJuliVQC.dloc_thread_threshold()) &&
-                          (B >= 2)
-            begin
-                # gather: collect B local vectors into the first B columns of VB
-                if use_outer_threads_local
-                    Threads.@threads for j = 0:(B-1)
-                        base = base_from_r(r0 + j)
-                        @inbounds @simd for t = 0:(dloc-1)
-                            idx = Int(base + offs[t+1]) + 1
-                            VB[t+1, j+1] = data[idx]
-                        end
-                    end
-                else
-                    for j = 0:(B-1)
-                        base = base_from_r(r0 + j)
-                        @inbounds @simd for t = 0:(dloc-1)
-                            idx = Int(base + offs[t+1]) + 1
-                            VB[t+1, j+1] = data[idx]
-                        end
-                    end
-                end
-
-                # OUTB[:,1:B] = Uloc * VB[:,1:B]
-
-                # Simple heuristic: small U + multiple columns → parallel over j; otherwise rely on BLAS
-                old_blas = get_blas_threads()
-                if use_outer_threads_local
-                    set_blas_threads!(1)  # avoid competition
-                end
-
-                @views mul!(OUTB[:, 1:B], Uloc, VB[:, 1:B])
-
-                if use_outer_threads_local
-                    set_blas_threads!(old_blas)
-                end
-
-                # scatter: write back
-                if use_outer_threads_local
-                    Threads.@threads for j = 0:(B-1)
-                        base = base_from_r(r0 + j)
-                        @inbounds @simd for t = 0:(dloc-1)
-                            idx = Int(base + offs[t+1]) + 1
-                            data[idx] = OUTB[t+1, j+1]
-                        end
-                    end
-                else
-                    for j = 0:(B-1)
-                        base = base_from_r(r0 + j)
-                        @inbounds @simd for t = 0:(dloc-1)
-                            idx = Int(base + offs[t+1]) + 1
-                            data[idx] = OUTB[t+1, j+1]
-                        end
-                    end
-                end
-            r0 += B
-            end
-        end
-        return nothing
+    finally
+        unlock(_APPLY_PLAN_CACHE_LOCK)
     end
+end
 
-#### b) apply! for DensityMatrix (noisy / noiseless) ####
-"""
-    apply!(circ::QCircuit, ρ::DensityMatrix)
+@inline function _scatter_bits(r::Int, other_strides::Vector{Int})
+    base = 0
+    bits = r
+    @inbounds for s in other_strides
+        if (bits & 0x1) == 0x1
+            base += s
+        end
+        bits >>= 1
+    end
+    return base
+end
 
-Applies the quantum circuit `circ` to the mixed state `ρ` (**in place**). 
-Supports circuits containing both noiseless gates (`QuantumGate`) and noisy channels (`QuantumMap`).  
-`ρ` is treated as a pure state of `2n` qubits,  
-where the ket indices are `1..n` and bra indices are `n+1..2n` (ket on lower bits, bra on higher bits).
-"""
-function apply!(circ::QCircuit, ρ::DensityMatrix)
-#    ops = flattened_ops(circ)
-    ops = circ
-    n = nqubits(ρ)
-    Tρ = eltype(ρ)
+@inline function _fill_panel_bases!(bases::Vector{Int}, start_r::Int, B::Int, other_strides::Vector{Int})
+    @inbounds for j in 1:B
+        bases[j] = _scatter_bits(start_r + j - 1, other_strides)
+    end
+    return nothing
+end
 
-    for (k, op) in enumerate(ops)
-        # Parametric operation: instantiate first
-        x = op isa ParamOp ? op.build(op.params) : op
+@inline function _gather_panel!(panel::AbstractMatrix, data::AbstractVector, bases::Vector{Int}, offs::Vector{Int}, dloc::Int, B::Int)
+    @inbounds for j in 1:B
+        base = bases[j]
+        for t in 1:dloc
+            panel[t, j] = data[base + offs[t]]
+        end
+    end
+    return nothing
+end
 
-        if x isa QuantumGate
-            _apply_gate_dm!(ρ.data, n, qubits(x), matrix(x))
-        elseif x isa QuantumMap
-            _apply_map_dm!(ρ.data, n, qubits(x), kraus(x))
+@inline function _scatter_panel!(data::AbstractVector, panel::AbstractMatrix, bases::Vector{Int}, offs::Vector{Int}, dloc::Int, B::Int)
+    @inbounds for j in 1:B
+        base = bases[j]
+        for t in 1:dloc
+            data[base + offs[t]] = panel[t, j]
+        end
+    end
+    return nothing
+end
+
+@generated function _matmul_small_panel!(
+    Y::AbstractMatrix{T},
+    U::AbstractMatrix{T},
+    X::AbstractMatrix{T},
+    ::Val{N},
+    B::Int,
+) where {T,N}
+    assigns = Expr[]
+    for i in 1:N
+        rhs = nothing
+        for k in 1:N
+            term = :(U[$i, $k] * X[$k, j])
+            rhs = rhs === nothing ? term : :($rhs + $term)
+        end
+        push!(assigns, :(Y[$i, j] = $rhs))
+    end
+    return quote
+        @inbounds for j in 1:B
+            $(assigns...)
+        end
+        return Y
+    end
+end
+
+if NewMyJuliVQC.has_loopvectorization()
+    @eval begin
+        function _matmul_panel_generic!(Y::AbstractMatrix{T}, U::AbstractMatrix{T}, X::AbstractMatrix{T}, B::Int) where {T<:Number}
+            dloc = size(U, 1)
+            @inbounds for j in 1:B
+                LoopVectorization.@turbo for i in 1:dloc
+                    acc = zero(T)
+                    for k in 1:dloc
+                        acc += U[i, k] * X[k, j]
+                    end
+                    Y[i, j] = acc
+                end
+            end
+            return Y
+        end
+    end
+else
+    function _matmul_panel_generic!(Y::AbstractMatrix{T}, U::AbstractMatrix{T}, X::AbstractMatrix{T}, B::Int) where {T<:Number}
+        dloc = size(U, 1)
+        @inbounds for j in 1:B
+            for i in 1:dloc
+                acc = zero(T)
+                @simd for k in 1:dloc
+                    acc += U[i, k] * X[k, j]
+                end
+                Y[i, j] = acc
+            end
+        end
+        return Y
+    end
+end
+
+function _panelmul!(Y::AbstractMatrix{T}, U::AbstractMatrix{T}, X::AbstractMatrix{T}, B::Int) where {T<:Number}
+    dloc = size(U, 1)
+    if dloc == 1
+        @inbounds for j in 1:B
+            Y[1, j] = U[1, 1] * X[1, j]
+        end
+        return Y
+    elseif dloc == 2
+        return _matmul_small_panel!(Y, U, X, Val(2), B)
+    elseif dloc == 4
+        return _matmul_small_panel!(Y, U, X, Val(4), B)
+    elseif dloc == 8
+        return _matmul_small_panel!(Y, U, X, Val(8), B)
+    elseif dloc >= 16
+        @views mul!(Y[:, 1:B], U, X[:, 1:B])
+        return Y
+    else
+        return _matmul_panel_generic!(Y, U, X, B)
+    end
+end
+
+function _apply_local_matrix!(data::Vector{T}, nlogical::Int, positions::AbstractVector{<:Integer}, U::AbstractMatrix) where {T<:Number}
+    plan = _get_apply_plan(nlogical, positions)
+    size(U, 1) == plan.dloc || throw(ArgumentError("local matrix size does not match the requested positions"))
+    size(U, 1) == size(U, 2) || throw(ArgumentError("local matrix must be square"))
+
+    Uloc = Matrix{T}(U)
+    X = Matrix{T}(undef, plan.dloc, plan.panel)
+    Y = similar(X)
+    bases = Vector{Int}(undef, plan.panel)
+
+    r0 = 0
+    while r0 < plan.drest
+        B = min(plan.panel, plan.drest - r0)
+        _fill_panel_bases!(bases, r0, B, plan.other_strides)
+        _gather_panel!(X, data, bases, plan.offs, plan.dloc, B)
+        _panelmul!(Y, Uloc, X, B)
+        _scatter_panel!(data, Y, bases, plan.offs, plan.dloc, B)
+        r0 += B
+    end
+    return data
+end
+
+function apply!(circ::QCircuit, ψ::StateVector)
+    n = nqubits(ψ)
+    for (i, op) in enumerate(circ.operations)
+        if op isa QuantumMap
+            throw(ArgumentError("apply!(StateVector, ...) only supports noiseless circuits; found QuantumMap at position $i"))
+        elseif op isa ParamOp
+            gate = instantiate(op)
+            _apply_local_matrix!(ψ.data, n, gate.positions, gate.data)
         else
-            throw(ArgumentError(
-                "apply!(DensityMatrix) expects QuantumGate/QuantumMap/ParamOp; got $(typeof(x)) at position $k"))
+            _apply_local_matrix!(ψ.data, n, op.positions, op.data)
+        end
+    end
+    return ψ
+end
+
+function _apply_density_gate_unitary!(data::Vector{T}, n::Int, pos::AbstractVector{<:Integer}, U::AbstractMatrix) where {T<:Number}
+    nlogical = 2n
+    _apply_local_matrix!(data, nlogical, pos, Matrix{T}(U))
+    _apply_local_matrix!(data, nlogical, n .+ collect(Int, pos), Matrix{T}(conj(U)))
+    return data
+end
+
+function _apply_density_gate_inverse!(data::Vector{T}, n::Int, pos::AbstractVector{<:Integer}, U::AbstractMatrix) where {T<:Number}
+    nlogical = 2n
+    _apply_local_matrix!(data, nlogical, pos, Matrix{T}(adjoint(U)))
+    _apply_local_matrix!(data, nlogical, n .+ collect(Int, pos), Matrix{T}(transpose(U)))
+    return data
+end
+
+function _apply_density_gate_adjoint!(data::Vector{T}, n::Int, pos::AbstractVector{<:Integer}, U::AbstractMatrix) where {T<:Number}
+    return _apply_density_gate_inverse!(data, n, pos, U)
+end
+
+function _apply_density_map!(data::Vector{T}, n::Int, M::QuantumMap) where {T<:Number}
+    pos2 = vcat(M.positions, n .+ M.positions)
+    _apply_local_matrix!(data, 2n, pos2, Matrix{T}(superoperator(M)))
+    return data
+end
+
+function apply!(circ::QCircuit, ρ::DensityMatrix)
+    n = nqubits(ρ)
+    for op in circ.operations
+        if op isa ParamOp
+            gate = instantiate(op)
+            _apply_density_gate_unitary!(ρ.data, n, gate.positions, gate.data)
+        elseif op isa QuantumGate
+            _apply_density_gate_unitary!(ρ.data, n, op.positions, op.data)
+        else
+            _apply_density_map!(ρ.data, n, op)
         end
     end
     return ρ
 end
 
-# -- Internal: apply an m-qubit quantum gate U to a density matrix --
-# After vectorization, this becomes a 2m-qubit gate conj(U) ⊗ U.
-# data: vec(ρ) (length 4^n)
-# n: total number of qubits
-# pos: physical positions of the gate (1-based)
-# U: local 2^m×2^m matrix
-function _apply_gate_dm!(data::Vector{Tρ}, n::Int, pos::Vector{Int}, U::AbstractMatrix{S}) where {Tρ,S}
-    m = length(pos)
-    # In the vectorized 2n-qubit system, ket occupies [pos] (lower bits), bra at [n .+ pos] (higher bits).
-    pos2 = vcat(pos, n .+ pos)
-    # Local operator: vec(U ρ U†) = (conj(U) ⊗ U) * vec(ρ)
-    Uket = Matrix{Tρ}(U)
-    Ubra = conj.(Uket)
-    U2   = kron(Ubra, Uket)   # Note order: bra (slow index) first, then ket (fast index)
-    _apply_gate!(data, pos2, U2)
-    return nothing
-end
-
-# -- Internal: apply Kraus channel {Kₗ} to a density matrix --
-# After vectorization: ∑ₗ conj(Kₗ) ⊗ Kₗ
-function _apply_map_dm!(data::Vector{Tρ}, n::Int, pos::Vector{Int}, Ks::Vector{<:AbstractMatrix}) where {Tρ}
-    m   = length(pos)
-    d   = 1 << m              # 2^m
-    pos2 = vcat(pos, n .+ pos)
-
-    # Aggregate into a 4^m×4^m local matrix: A = ∑ₗ conj(Kₗ) ⊗ Kₗ
-    A = zeros(Tρ, d*d, d*d)
-    @inbounds for K in Ks
-        Kt = Matrix{Tρ}(K)
-        A .+= kron(conj.(Kt), Kt)
-    end
-    _apply_gate!(data, pos2, A)
-    return nothing
-end
-
-#### c) apply (out-of-place) & circ * state ####
-
-"""
-    apply(circ::QCircuit, ψ::StateVector) -> StateVector
-
-Out-of-place version: returns a new pure state after applying `circ`  
-without modifying the input `ψ`.  
-Equivalent to `circ * ψ`.
-"""
 function apply(circ::QCircuit, ψ::StateVector)
-    ψcopy = StateVector{eltype(ψ)}(copy(ψ.data))  # Deep copy data
-    apply!(circ, ψcopy)
-    return ψcopy
+    out = copy(ψ)
+    apply!(circ, out)
+    return out
 end
 
-"""
-    apply(circ::QCircuit, ρ::DensityMatrix) -> DensityMatrix
-
-Out-of-place version: returns a new density matrix after applying `circ`  
-without modifying the input `ρ`.  
-Equivalent to `circ * ρ`.
-"""
 function apply(circ::QCircuit, ρ::DensityMatrix)
-    ρcopy = DensityMatrix{eltype(ρ)}(copy(ρ.data))  # Deep copy data (preserving vectorized storage)
-    apply!(circ, ρcopy)
-    return ρcopy
+    out = copy(ρ)
+    apply!(circ, out)
+    return out
 end
 
-# Operator overloading: circ * state ≡ apply(circ, state)
-Base.:*(circ::QCircuit, ψ::StateVector)   = apply(circ, ψ)
+Base.:*(circ::QCircuit, ψ::StateVector) = apply(circ, ψ)
 Base.:*(circ::QCircuit, ρ::DensityMatrix) = apply(circ, ρ)
-
-# === d) AD-friendly apply (no in-place writes visible to AD) ===
-using Zygote: Buffer, copy, ignore
-
-"""
-    apply_ad(circ::QCircuit, ψ::StateVector) -> StateVector
-
-Same semantics as `apply(circ, ψ)`, but Zygote-friendly:  
-internally performs no in-place modifications visible to automatic differentiation.  
-Suitable for general AD use cases; slightly slower than `apply!/apply`.
-"""
-
-function _apply_gate_ad(data::Vector{T}, positions::Vector{Int}, U::AbstractMatrix{S}) where {T,S}
-    m = length(positions)
-    N = length(data)
-    n = floor(Int, log2(N))
-    strides = map(p -> 1 << (p - 1), positions)
-    dloc = 1 << m
-    drest = 1 << (n - m)
-
-    Uloc = Matrix{T}(U)
-
-    offs = ignore() do
-        # Purely functional construction, no setindex!; the entire result is ignored by AD (treated as constant)
-        [UInt(sum(((t >> (k-1)) & 0x1) == 1 ? strides[k] : 0 for k in 1:m)) for t in 0:(dloc-1)]
-    end
-
-    others = ignore() do
-    setdiff(collect(1:n), positions)
-    end
-    strides_other = map(p -> 1 << (p - 1), others)
-
-    base_from_r_ad(rr, strides_other) = begin
-        b = UInt(0); r = rr
-        @inbounds for k = 1:length(strides_other)
-            if (r & 0x1) == 0x1
-                b += UInt(strides_other[k])
-            end
-            r >>= 1
-        end
-        b
-    end
-
-    panel = min(8, drest)
-    next = Zygote.Buffer(similar(data))   # Keep this outside the while loop; copy only once at the end of the layer
-
-    r0 = 0
-    while r0 < drest
-        B = min(panel, drest - r0)
-
-        # For each panel, create a new Buffer and discard it after use (it will not be written in the next round)
-        VBbuf = Zygote.Buffer(Matrix{T}(undef, dloc, B))
-
-        # gather -> VBbuf  (parallelizable: columns of VBbuf accessed by different j do not conflict)
-        # Decide whether to enable outer-level parallelism (use a local variable to avoid treating a function name as a Bool)
-        use_outer_threads_local =
-            MyJuliVQC.use_outer_threads() &&
-            (dloc <= MyJuliVQC.dloc_thread_threshold()) &&
-            (B >= 2)
-        if use_outer_threads_local 
-            Threads.@threads for j = 0:(B-1)
-                base = base_from_r_ad(r0 + j, strides_other)
-                @inbounds @simd for t = 0:(dloc-1)
-                    idx = Int(base + offs[t+1]) + 1
-                    VBbuf[t+1, j+1] = data[idx]
-                end
-            end
-        else
-            for j = 0:(B-1)
-                base = base_from_r_ad(r0 + j, strides_other)
-                @inbounds @simd for t = 0:(dloc-1)
-                    idx = Int(base + offs[t+1]) + 1
-                    VBbuf[t+1, j+1] = data[idx]
-                end
-            end
-        end
-        # Materialize once before multiplication; VBbuf is frozen immediately, but we no longer write to it this round
-        VB = copy(VBbuf)                  # Matrix{T} (dloc, B)
-
-        # Simple heuristic: for small U + many columns, parallelize over j; otherwise delegate to BLAS
-        old_blas = get_blas_threads()
-        if use_outer_threads_local
-            set_blas_threads!(1)  # avoid contention
-        end
-
-        OUTsub = Uloc * VB # (dloc, B)
-
-        if use_outer_threads_local
-            set_blas_threads!(old_blas)
-        end
-
-        # scatter -> Buffer next  (parallelizable: index sets written by different j into next do not overlap)
-        if use_outer_threads_local 
-            Threads.@threads for j = 0:(B-1)
-                base = base_from_r_ad(r0 + j, strides_other)
-                @inbounds @simd for t = 0:(dloc-1)
-                    idx = Int(base + offs[t+1]) + 1
-                    next[idx] = OUTsub[t+1, j+1]
-                end
-            end
-        else
-            for j = 0:(B-1)
-                base = base_from_r_ad(r0 + j, strides_other)
-                @inbounds @simd for t = 0:(dloc-1)
-                    idx = Int(base + offs[t+1]) + 1
-                    next[idx] = OUTsub[t+1, j+1]
-                end
-            end
-        end
-        r0 += B
-    end
-
-    return copy(next)  # Only here do we materialize next into an actual Vector
-end
-
-function apply_ad(circ::QCircuit, ψ::StateVector)
-    # Flattened sequence of operations; keep the same execution order and instantiation logic as apply!
-#    ops = flattened_ops(circ)
-    ops = circ
-    Tψ  = eltype(ψ)
-
-    cur = copy(ψ.data) 
-
-    # Layer by layer: each layer's gather/multiply/scatter writes to a Buffer
-    for op in ops
-        op isa QuantumMap && throw(ArgumentError(
-            "apply_ad(StateVector) only supports noiseless circuits (found QuantumMap at position $k)"))
-
-        gate = op isa ParamOp ? op.build(op.params) :
-               (op isa QuantumGate ? op :
-                throw(ArgumentError("unsupported operation $(typeof(op)) (expected QuantumGate or ParamOp)")))
-
-        # — Same block algorithm as _apply_gate!, but the target container is a Buffer —
-        positions = qubits(gate)
-        U   = matrix(gate)
-        cur = _apply_gate_ad(cur, positions, U)   # update cur
-    end
-
-    return StateVector{Tψ}(copy(cur))  # Materialize into a real Vector and return
-end
-
-"""
-    apply_ad(circ::QCircuit, ρ::DensityMatrix) -> DensityMatrix
-
-Same semantics as `apply(circ, ρ)`, but Zygote-friendly:  
-no in-place modifications are made to arrays visible to differentiation.  
-Suitable for “general AD” scenarios (with or without noise).
-"""
-function apply_ad(circ::QCircuit, ρ::DensityMatrix)
-#    ops = flattened_ops(circ)
-    ops = circ
-    n   = nqubits(ρ)
-    Tρ  = eltype(ρ)
-
-    cur = copy(ρ.data)   
-
-    for op in ops
-        x = op isa ParamOp ? op.build(op.params) : op
-
-        if x isa QuantumGate
-            # Superoperator: conj(U) ⊗ U, acting on the 2n bits at [pos ; n .+ pos]
-            pos  = qubits(x)
-            Uket = Matrix{Tρ}(matrix(x))
-            Ubra = conj.(Uket)
-            S    = kron(Ubra, Uket)
-            pos2 = vcat(pos, n .+ pos)
-            cur = _apply_gate_ad(cur, pos2, S) 
-        elseif x isa QuantumMap
-            # Aggregate Kraus operators into a superoperator: A = Σₗ conj(Kₗ) ⊗ Kₗ
-            pos = qubits(x)
-            Ks  = kraus(x)
-            m   = length(pos)
-            d   = 1 << m
-
-            A = zeros(Tρ, d*d, d*d)
-            @inbounds for K in Ks
-                Kt = Matrix{Tρ}(K)
-                A .+= kron(conj.(Kt), Kt)
-            end
-            pos2 = vcat(pos, n .+ pos)
-
-            let S = A
-                cur = _apply_gate_ad(cur, pos2, S) 
-            end
-        else
-            throw(ArgumentError(
-                "apply_ad(DensityMatrix) expected QuantumGate/QuantumMap/ParamOp; got $(typeof(x))"))
-        end
-    end
-
-    return DensityMatrix{Tρ}(copy(cur))
-end
-
-# --- Tell Zygote to ignore in-place kernels (no AD through them) ---
-using Zygote
-
-Zygote.@nograd apply!
-Zygote.@nograd _apply_gate!
-Zygote.@nograd _apply_gate_dm!
-Zygote.@nograd _apply_map_dm!
-

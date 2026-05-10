@@ -1,7 +1,7 @@
 using Test
-using MyJuliVQC
+using NewMyJuliVQC
 
-const gradientMJVQC = MyJuliVQC.gradient
+const gradientMJVQC = NewMyJuliVQC.gradient
 
 #log_path = "grad_desc_log_noisy.txt"
 #io = open(log_path, "w")   

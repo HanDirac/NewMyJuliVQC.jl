@@ -1,11 +1,11 @@
 using Test
 using LinearAlgebra
-using MyJuliVQC
-using MyJuliVQC.Gates
-using MyJuliVQC.Channels
+using NewMyJuliVQC
+using NewMyJuliVQC.Gates
+using NewMyJuliVQC.Channels
 
 # For readability
-ap = MyJuliVQC.active_parameters
+ap = NewMyJuliVQC.active_parameters
 
 @testset "active_parameters: basics" begin
     # Empty circuit

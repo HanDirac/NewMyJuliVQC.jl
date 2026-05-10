@@ -1,4 +1,9 @@
 Manifest.toml
 docs/build/
 .vscode/
+cited/
+docs(待修改)/
+vs_Pennylane_result/
+README（待修改）.md
+LICENSE（待修改）
 

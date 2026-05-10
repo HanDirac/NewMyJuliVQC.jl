@@ -1,11 +1,11 @@
 using Test
 using LinearAlgebra
-using MyJuliVQC
-using MyJuliVQC: QubitsTerm, QubitsOperator, expectation, StateVector, DensityMatrix
+using NewMyJuliVQC
+using NewMyJuliVQC: QubitsTerm, QubitsOperator, expectation, StateVector, DensityMatrix
 
-const positions = MyJuliVQC.positions
-const oplist    = MyJuliVQC.oplist
-const coeff     = MyJuliVQC.coeff
+const positions = NewMyJuliVQC.positions
+const oplist    = NewMyJuliVQC.oplist
+const coeff     = NewMyJuliVQC.coeff
 
 # ----------------------------
 # helpers: states & utilities

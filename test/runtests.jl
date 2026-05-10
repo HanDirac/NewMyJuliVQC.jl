@@ -1,5 +1,5 @@
 using InteractiveUtils
-using MyJuliVQC
+using NewMyJuliVQC
 using Test
 
 include(joinpath(@__DIR__, "test_statevector.jl"))

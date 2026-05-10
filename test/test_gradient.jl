@@ -1,13 +1,13 @@
 using Test
 using LinearAlgebra
 using Random
-using MyJuliVQC
+using NewMyJuliVQC
 
 # Internal helpers needed: packing/writing circuit parameters
 # (consistent with src/gradient.jl)
-#using MyJuliVQC: flattened_ops
+#using NewMyJuliVQC: flattened_ops
 
-const _kron_many = MyJuliVQC._kron_many
+const _kron_many = NewMyJuliVQC._kron_many
 
 # Heisenberg-1D (constructed with existing QubitsTerm/QubitsOperator)
 function heisenberg_1d(L; hz=0.3, J=0.7)
@@ -39,10 +39,10 @@ function build_circuit(; L=3, depth=4, rng::AbstractRNG=Random.default_rng())
 end
 
 # Loss and gradient utilities (directly exported by the package)
-#const LossExpectationRealSV = MyJuliVQC.LossExpectationRealSV
-#const LossExpectationRealDM = MyJuliVQC.LossExpectationRealDM
-const gradientMJVQC         = MyJuliVQC.gradient
-#const apply_ad              = MyJuliVQC.apply_ad
+#const LossExpectationRealSV = NewMyJuliVQC.LossExpectationRealSV
+#const LossExpectationRealDM = NewMyJuliVQC.LossExpectationRealDM
+const gradientMJVQC         = NewMyJuliVQC.gradient
+#const apply_ad              = NewMyJuliVQC.apply_ad
 
 @testset "gradient (SV & DM)" begin
     L  = 3
@@ -69,10 +69,10 @@ const gradientMJVQC         = MyJuliVQC.gradient
 
     # Verify which gradient method is dispatched (multiple dispatch check)
     let
-#        m_gen_sv = @which MyJuliVQC.gradient(lossa, circ)
-#        m_gen_dm = @which MyJuliVQC.gradient(lossd, circ)
-        m_spc_c  = @which MyJuliVQC.gradient(lossc,  circ)
-        m_spc_f  = @which MyJuliVQC.gradient(lossf,  circ)
+#        m_gen_sv = @which NewMyJuliVQC.gradient(lossa, circ)
+#        m_gen_dm = @which NewMyJuliVQC.gradient(lossd, circ)
+        m_spc_c  = @which NewMyJuliVQC.gradient(lossc,  circ)
+        m_spc_f  = @which NewMyJuliVQC.gradient(lossf,  circ)
 
         # General dispatch should hit gradient(::Function, ::QCircuit)
 #        @test occursin("Function", string(m_gen_sv.sig)) && occursin("QCircuit", string(m_gen_sv.sig))

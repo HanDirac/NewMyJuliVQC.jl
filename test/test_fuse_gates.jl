@@ -1,11 +1,11 @@
 using Test
 using LinearAlgebra
-using MyJuliVQC
-using MyJuliVQC.Gates
+using NewMyJuliVQC
+using NewMyJuliVQC.Gates
 
 # --- convenient aliases ---
-m(g) = MyJuliVQC.matrix(g)
-q(g) = MyJuliVQC.qubits(g)
+m(g) = NewMyJuliVQC.matrix(g)
+q(g) = NewMyJuliVQC.qubits(g)
 
 # --- basic 1-qubit matrices (2×2) ---
 I2(T=ComplexF64) = Matrix{T}(I, 2, 2)
@@ -55,7 +55,7 @@ end
         CNOTGate(2, 1)                            # 13 two-qubit
     ])
 
-    fused = MyJuliVQC.fuse_gates(circ)
+    fused = NewMyJuliVQC.fuse_gates(circ)
 
     # Expected structure (from left to right):
     # 1) CNOT(1,2) absorbs its right-neighbor X(2) → (X⊗I) * CNOT
@@ -70,9 +70,9 @@ end
     # 9) final CNOT(2,1) absorbs left Y(1) (right-multiplied)
     #
     # So fused should contain: 7 elements (all QuantumGate)
-    @test fused isa MyJuliVQC.QCircuit
+    @test fused isa  NewMyJuliVQC.QCircuit
     @test length(fused) == 7
-    @test all(x -> x isa MyJuliVQC.QuantumGate, fused.operations)
+    @test all(x -> x isa NewMyJuliVQC.QuantumGate, fused.operations)
 
     # Check qubit positions
     @test q(fused[1]) == [1, 2]     # CNOT(1,2) absorb X(2)
@@ -116,7 +116,7 @@ end
 end
 
 @testset "fuse_gates: error handling / invalid inputs" begin
-    fg = MyJuliVQC.fuse_gates
+    fg = NewMyJuliVQC.fuse_gates
 
     # 1) circuit contains QuantumMap (noise channel) → must throw
     c1 = QCircuit([XGate(1), Depolarizing(1; p=0.1), CNOTGate(1, 2)])
@@ -163,7 +163,7 @@ end
         CNOTGate(2, 1)                            # 13 two-qubit
     ])
 
-    fused = MyJuliVQC.fuse_gates(circ)
+    fused = NewMyJuliVQC.fuse_gates(circ)
 
     # Define vec = normalized([1, 2i, 3, 4i, 5, 6i, 7, 8i])
     vec = normalize(ComplexF64[

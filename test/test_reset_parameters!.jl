@@ -1,14 +1,14 @@
 using Test
 using LinearAlgebra
-using MyJuliVQC
-using MyJuliVQC.Gates
-using MyJuliVQC.Channels
+using NewMyJuliVQC
+using NewMyJuliVQC.Gates
+using NewMyJuliVQC.Channels
 
-ap = MyJuliVQC.active_parameters
-rp! = MyJuliVQC.reset_parameters!
+ap = NewMyJuliVQC.active_parameters
+rp! = NewMyJuliVQC.reset_parameters!
 
 # Small helper: check whether an object is a "parametric operation descriptor"
-_is_paramop(x) = x isa MyJuliVQC.Gates.ParamOp
+_is_paramop(x) = x isa NewMyJuliVQC.Gates.ParamOp
 
 # Check whether two ParamOp objects are equivalent (semantically), not literally equal
 function paramops_equivalent(a, b; atol_par = sqrt(eps(Float64)), atol_mat = 1e-10)
@@ -17,14 +17,14 @@ function paramops_equivalent(a, b; atol_par = sqrt(eps(Float64)), atol_mat = 1e-
     a.mask == b.mask || return false
     # parameters approximately match (promote to Float64 before comparison to avoid eltype mismatch)
     all(isapprox.(Float64.(a.params), Float64.(b.params); atol=atol_par, rtol=0)) || return false
-    # gates built by `build` must match (same qubit positions and matrices)
-    ga = a(a.params)  # ParamOp is callable
-    gb = b(b.params)
-    ga isa MyJuliVQC.QuantumGate && gb isa MyJuliVQC.QuantumGate ||
+    # materialized gates must match (same qubit positions and matrices)
+    ga = instantiate(a)
+    gb = instantiate(b)
+    ga isa NewMyJuliVQC.QuantumGate && gb isa NewMyJuliVQC.QuantumGate ||
         return false
-    MyJuliVQC.qubits(ga) == MyJuliVQC.qubits(gb) ||
+    NewMyJuliVQC.qubits(ga) == NewMyJuliVQC.qubits(gb) ||
         return false
-    isapprox(MyJuliVQC.matrix(ga), MyJuliVQC.matrix(gb); atol=atol_mat, rtol=0)
+    isapprox(NewMyJuliVQC.matrix(ga), NewMyJuliVQC.matrix(gb); atol=atol_mat, rtol=0)
 end
 
 @testset "reset_parameters!: basic single-parameter op" begin
@@ -107,10 +107,10 @@ end
     @test paramops_equivalent(c[4], expect4)
 
     # Also confirm that the middle two elements keep their types and positions
-    @test c[2] isa MyJuliVQC.QuantumGate
-    @test MyJuliVQC.qubits(c[2]) == [1, 2]     # CNOT(1,2)
-    @test c[3] isa MyJuliVQC.QuantumMap
-    @test MyJuliVQC.qubits(c[3]) == [2]        # Depolarizing(2; p=0.2)
+    @test c[2] isa NewMyJuliVQC.QuantumGate
+    @test NewMyJuliVQC.qubits(c[2]) == [1, 2]     # CNOT(1,2)
+    @test c[3] isa NewMyJuliVQC.QuantumMap
+    @test NewMyJuliVQC.qubits(c[3]) == [2]        # Depolarizing(2; p=0.2)
 
         
 end
@@ -139,8 +139,8 @@ end
     @test paramops_equivalent(c[3], expect_rz)
 
     # Also confirm the first element is still the fixed XGate(1)
-    @test c[1] isa MyJuliVQC.QuantumGate
-    @test MyJuliVQC.qubits(c[1]) == [1]
+    @test c[1] isa NewMyJuliVQC.QuantumGate
+    @test NewMyJuliVQC.qubits(c[1]) == [1]
 
 end
 

@@ -1,7 +1,7 @@
 using Test
 using LinearAlgebra
-using MyJuliVQC  
-using MyJuliVQC: positions, oplist, coeff, simplify!, numeric_eltype
+using NewMyJuliVQC  
+using NewMyJuliVQC: positions, oplist, coeff, simplify!, numeric_eltype
 
 # Helper: capture the string output of show(io, x)
 capture_show(x) = (buf = IOBuffer(); show(buf, x); String(take!(buf)))

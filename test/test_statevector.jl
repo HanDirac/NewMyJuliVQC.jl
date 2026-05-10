@@ -1,5 +1,5 @@
 using Test
-using MyJuliVQC
+using NewMyJuliVQC
 using LinearAlgebra
 
 @testset "StateVector constructors" begin
@@ -9,7 +9,7 @@ using LinearAlgebra
     @test length(ψ) == 2^3
     @test ψ[1] == 1
     @test all(ψ.data[2:end] .== 0)
-    @test MyJuliVQC.nqubits(ψ) == 3
+    @test NewMyJuliVQC.nqubits(ψ) == 3
 
     # Force element type
     ψr = StateVector(Float64, 2)
@@ -33,10 +33,10 @@ using LinearAlgebra
     # Zero-qubit state (length 1)
     ψ0 = StateVector(0)
     @test length(ψ0) == 1
-    @test MyJuliVQC.nqubits(ψ0) == 0
+    @test NewMyJuliVQC.nqubits(ψ0) == 0
 
     # Length not a power of 2 should throw an error
-    @test_throws AssertionError StateVector([1.0, 0.0, 0.0])
+    @test_throws ArgumentError StateVector([1.0, 0.0, 0.0])
     # Negative n should throw an error
-    @test_throws AssertionError StateVector(-1)
+    @test_throws ArgumentError StateVector(-1)
 end

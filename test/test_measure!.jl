@@ -1,7 +1,7 @@
 using Test
 using LinearAlgebra
 using Random
-using MyJuliVQC
+using NewMyJuliVQC
 
 # Let qubit 1 be the global LSB (fastest-changing index), and construct
 # |ψ⟩ = q4 ⊗ q3 ⊗ q2 ⊗ q1
@@ -18,11 +18,11 @@ normed(v) = v ./ norm(v)
     q4 = normed([1.0, 2.0im])
 
     ψvec = kron4(q1, q2, q3, q4) |> normed
-    ψ    = MyJuliVQC.StateVector(ψvec)       # Already normalized
+    ψ    = NewMyJuliVQC.StateVector(ψvec)       # Already normalized
 
     # Fix the RNG seed for reproducibility
     rng = MersenneTwister(1234)
-    out, prob = MyJuliVQC.measure!(ψ, 2; rng=rng)
+    out, prob = NewMyJuliVQC.measure!(ψ, 2; rng=rng)
 
     # Expected outcome: either (0, 0.75) or (1, 0.25)
     if out == 0
@@ -47,7 +47,7 @@ normed(v) = v ./ norm(v)
 
     # A repeated measurement on the same qubit must yield the same outcome
     # with probability 1 (post-measurement consistency)
-    out2, prob2 = MyJuliVQC.measure!(ψ, 2; rng=rng)
+    out2, prob2 = NewMyJuliVQC.measure!(ψ, 2; rng=rng)
     @test out2 == out
     @test isapprox(prob2, 1.0; atol=1e-12, rtol=0)
 end
@@ -70,7 +70,7 @@ end
 
     # ρ = 0.3|ψ₁⟩⟨ψ₁| + 0.7|ψ₂⟩⟨ψ₂|
     ρmat = 0.3*(ψ1*ψ1') + 0.7*(ψ2*ψ2')
-    ρ    = MyJuliVQC.DensityMatrix(ρmat)
+    ρ    = NewMyJuliVQC.DensityMatrix(ρmat)
 
     # Theoretical measurement probabilities on qubit 2:
     # P(1) = 0.3*(1/4) + 0.7*(1/3) = 37/120 ≈ 0.30833
@@ -79,7 +79,7 @@ end
     p0_expect = 83/120
 
     rng = MersenneTwister(5678)
-    out, prob = MyJuliVQC.measure!(ρ, 2; rng=rng)
+    out, prob = NewMyJuliVQC.measure!(ρ, 2; rng=rng)
 
     if out == 0
         @test isapprox(prob, p0_expect; atol=1e-12, rtol=0)
@@ -104,7 +104,7 @@ end
     end
 
     # Repeated measurement must now be deterministic
-    out2, prob2 = MyJuliVQC.measure!(ρ, 2; rng=rng)
+    out2, prob2 = NewMyJuliVQC.measure!(ρ, 2; rng=rng)
     @test out2 == out
     @test isapprox(prob2, 1.0; atol=1e-12, rtol=0)
 end
@@ -124,7 +124,7 @@ build_psai1_statevector() = begin
     q4 = normed([1.0, 2.0im])
 
     ψvec = normed(kron4(q1, q2, q3, q4))
-    MyJuliVQC.StateVector(ψvec)
+    NewMyJuliVQC.StateVector(ψvec)
 end
 
 build_rho_mixture() = begin
@@ -146,7 +146,7 @@ build_rho_mixture() = begin
     ψ2   = normed(kron4(q1b, q2b, q3b, q4b))
 
     ρmat = 0.3*(ψ1*ψ1') + 0.7*(ψ2*ψ2')
-    MyJuliVQC.DensityMatrix(ρmat)
+    NewMyJuliVQC.DensityMatrix(ρmat)
 end
 
 # ---------- 1) Perform 120 measurements on |ψ₁⟩ (each trial starts from a fresh copy) ----------
@@ -157,8 +157,8 @@ begin
 
     results = Int[]
     for t in 1:120
-        ψ_copy = MyJuliVQC.StateVector(copy(psai_1_orig.data))  
-        out, _ = MyJuliVQC.measure!(ψ_copy, meas_qubit; rng=rng)
+        ψ_copy = NewMyJuliVQC.StateVector(copy(psai_1_orig.data))  
+        out, _ = NewMyJuliVQC.measure!(ψ_copy, meas_qubit; rng=rng)
         push!(results, out)
     end
 
@@ -176,8 +176,8 @@ begin
 
     results = Int[]
     for t in 1:120
-        ρ_copy = MyJuliVQC.DensityMatrix(copy(rho_orig.data))   
-        out, _ = MyJuliVQC.measure!(ρ_copy, meas_qubit; rng=rng)
+        ρ_copy = NewMyJuliVQC.DensityMatrix(copy(rho_orig.data))   
+        out, _ = NewMyJuliVQC.measure!(ρ_copy, meas_qubit; rng=rng)
         push!(results, out)
     end
 
